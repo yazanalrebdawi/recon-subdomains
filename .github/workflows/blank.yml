@@ -1,210 +1,170 @@
+# Subdomain Monitor
+#
+# Scans every hostname in known-subdomains.txt (NOT the root domain)
+# with subfinder + chaos, merges sub-of-sub results, and notifies Discord
+# only when new names appear.
+#
+# Required GitHub Secrets:
+#   ALIENVAULT          -> subfinder alienvault
+#   BEVIGIL             -> subfinder bevigil
+#   CENSYS              -> subfinder censys (format: API_ID:API_SECRET)
+#   SECRET_GIT_HUB      -> subfinder github
+#   INTELX              -> subfinder intelx (format may be HOST:API_KEY)
+#   NETLAS              -> subfinder netlas
+#   SHODAN              -> subfinder shodan
+#   VIRUS_TOTAL         -> subfinder virustotal
+#   WHOISXMLAPI         -> subfinder whoisxmlapi
+#   ZOOMEVEAPI          -> subfinder zoomeyeapi (may need zoomeye.hk:KEY)
+#   CHAOS_KEY           -> subfinder chaos source + chaos CLI
+#   DISCORD_WEB_HOK     -> Discord webhook (notify on NEW names only)
+#
+# Optional (added at runtime only if this subfinder build lists the source):
+#   DIGITALYAMA, MERKLEMAP, PUGRECON
+#
 name: Subdomain Monitor
-
 on:
   schedule:
-    # Runs every 6 hours
-    - cron: '0 */6 * * *'
+    - cron: '0 0 */5 * *'
   workflow_dispatch:
-    inputs:
-      domain:
-        description: 'Target domain to scan'
-        required: true
-        default: 'blue.ch'
-
-# Set permissions for the workflow
 permissions:
   contents: write
-
 jobs:
   monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: true
-          clean: true
           fetch-depth: 1
-
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
-
-      - name: Install subfinder
+          go-version: 'stable'
+      - name: Install subfinder and chaos
         run: |
           go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
-          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
-
-      - name: Configure Subfinder API Keys
+          go install -v github.com/projectdiscovery/chaos-client/cmd/chaos@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Verify tools
+        run: |
+          subfinder -version
+          chaos -h | head -n 20 || true
+      - name: Configure Subfinder API keys
+        env:
+          ALIENVAULT: ${{ secrets.ALIENVAULT }}
+          BEVIGIL: ${{ secrets.BEVIGIL }}
+          CENSYS: ${{ secrets.CENSYS }}
+          SECRET_GIT_HUB: ${{ secrets.SECRET_GIT_HUB }}
+          INTELX: ${{ secrets.INTELX }}
+          NETLAS: ${{ secrets.NETLAS }}
+          SHODAN: ${{ secrets.SHODAN }}
+          VIRUS_TOTAL: ${{ secrets.VIRUS_TOTAL }}
+          WHOISXMLAPI: ${{ secrets.WHOISXMLAPI }}
+          ZOOMEVEAPI: ${{ secrets.ZOOMEVEAPI }}
+          CHAOS_KEY: ${{ secrets.CHAOS_KEY }}
+          DIGITALYAMA: ${{ secrets.DIGITALYAMA }}
+          MERKLEMAP: ${{ secrets.MERKLEMAP }}
+          PUGRECON: ${{ secrets.PUGRECON }}
         run: |
           mkdir -p ~/.config/subfinder
-          cat << 'EOF' > ~/.config/subfinder/provider-config.yaml
-          alienvault:
-            - "${{ secrets.ALIENVAULT }}"
-
-          bevigil:
-            - "${{ secrets.BEVIGIL }}"
-
-          censys:
-            - "${{ secrets.CENSYS }}"
-
-          github:
-            - "${{ secrets.SECRET_GIT_HUB }}"
-
-          intelx:
-            - "${{ secrets.INTELX }}"
-
-          netlas:
-            - "${{ secrets.NETLAS }}"
-
-          shodan:
-            - "${{ secrets.SHODAN }}"
-
-          virustotal:
-            - "${{ secrets.VIRUS_TOTAL }}"
-
-          whoisxmlapi:
-            - "${{ secrets.WHOISXMLAPI }}"
-
-          zoomeye:
-            - "${{ secrets.ZOOMEVEAPI }}"
-          EOF
-          
-          # Note: Providers like DIGITALYAMA, MERKLEMAP, and PUGREON in your image 
-          # are either not natively supported by subfinder's YAML config or use different keys.
-          # They are listed in your secrets if needed for other tools.
-
-      - name: Verify installation
-        run: subfinder -version
-
-      - name: Run subfinder
+          python3 << 'PY'
+          import os
+          from pathlib import Path
+          dest = Path.home() / ".config" / "subfinder" / "provider-config.yaml"
+          def yaml_quote(value: str) -> str:
+              return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+          mapping = [
+              ("alienvault", "ALIENVAULT"),
+              ("bevigil", "BEVIGIL"),
+              ("censys", "CENSYS"),
+              ("github", "SECRET_GIT_HUB"),
+              ("intelx", "INTELX"),
+              ("netlas", "NETLAS"),
+              ("shodan", "SHODAN"),
+              ("virustotal", "VIRUS_TOTAL"),
+              ("whoisxmlapi", "WHOISXMLAPI"),
+              ("zoomeyeapi", "ZOOMEVEAPI"),
+              ("chaos", "CHAOS_KEY"),
+          ]
+          lines = []
+          for source, env_name in mapping:
+              value = os.environ.get(env_name, "").strip()
+              if value:
+                  lines.append(f"{source}:")
+                  lines.append(f"  - {yaml_quote(value)}")
+                  lines.append("")
+          dest.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+          print("Wrote subfinder provider-config.yaml")
+          PY
+          # Count non-empty mapped secrets without reprinting keys
+          python3 - << 'PY'
+          import os
+          names = [
+              "ALIENVAULT","BEVIGIL","CENSYS","SECRET_GIT_HUB","INTELX","NETLAS",
+              "SHODAN","VIRUS_TOTAL","WHOISXMLAPI","ZOOMEVEAPI","CHAOS_KEY"
+          ]
+          filled = sum(1 for n in names if os.environ.get(n, "").strip())
+          print(f"Configured {filled}/{len(names)} core API secrets")
+          PY
+          # Optional sources only if this subfinder build supports them
+          subfinder -ls > /tmp/subfinder-ls.txt 2>/dev/null || true
+          python3 << 'PY'
+          import os
+          from pathlib import Path
+          listing = Path("/tmp/subfinder-ls.txt").read_text(encoding="utf-8", errors="ignore").lower()
+          dest = Path.home() / ".config" / "subfinder" / "provider-config.yaml"
+          def yaml_quote(value: str) -> str:
+              return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+          optional = [
+              ("digitalyama", "DIGITALYAMA"),
+              ("merklemap", "MERKLEMAP"),
+              ("pugrecon", "PUGRECON"),
+          ]
+          extra = []
+          for source, env_name in optional:
+              value = os.environ.get(env_name, "").strip()
+              if value and source in listing:
+                  extra.append(f"{source}:")
+                  extra.append(f"  - {yaml_quote(value)}")
+                  extra.append("")
+                  print(f"Enabled optional source: {source}")
+              elif value:
+                  print(f"Skipping {source}: not listed by this subfinder build")
+          if extra:
+              with dest.open("a", encoding="utf-8") as fh:
+                  fh.write("\n".join(extra) + "\n")
+          PY
+      - name: Snapshot previous results
+        run: |
+          if [ -f final_sub_and_sub_to_subdomains.txt ]; then
+            cp final_sub_and_sub_to_subdomains.txt previous-for-compare.txt
+          else
+            cp known-subdomains.txt previous-for-compare.txt
+          fi
+          echo "PREVIOUS_COUNT=$(grep -cve '^$' previous-for-compare.txt || true)" >> "$GITHUB_ENV"
+      - name: Run subfinder on every known subdomain
+        run: |
+          touch subfinder-out.txt
+          subfinder -dL known-subdomains.txt -all -silent -max-time 240 -o subfinder-out.txt || true
+          echo "SUBFINDER_COUNT=$(grep -cve '^$' subfinder-out.txt || true)" >> "$GITHUB_ENV"
+      - name: Run chaos on every known subdomain
         env:
-          DOMAIN: ${{ github.event.inputs.domain || 'blue.ch' }}
+          CHAOS_KEY: ${{ secrets.CHAOS_KEY }}
         run: |
-          subfinder -d "$DOMAIN" -all -silent -o current-subdomains.txt
-          echo "SUBDOMAINS_COUNT=$(wc -l < current-subdomains.txt)" >> $GITHUB_ENV
-
-      - name: Check for previous results
-        id: check_previous
-        run: |
-          if [ -f previous-subdomains.txt ]; then
-            echo "previous_exists=true" >> $GITHUB_OUTPUT
-            echo "PREVIOUS_COUNT=$(wc -l < previous-subdomains.txt)" >> $GITHUB_ENV
+          touch chaos-out.txt
+          if [ -z "$CHAOS_KEY" ]; then
+            echo "CHAOS_KEY is empty; skipping chaos CLI"
+            echo "CHAOS_COUNT=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          HELP="$(chaos -h 2>&1 || true)"
+          if echo "$HELP" | grep -qE -- '-dL|-list'; then
+            chaos -dL known-subdomains.txt -silent -key "$CHAOS_KEY" -o chaos-out.txt || true
           else
-            echo "previous_exists=false" >> $GITHUB_OUTPUT
-            echo "PREVIOUS_COUNT=0" >> $GITHUB_ENV
-          fi
-
-      - name: Compare with previous results
-        if: steps.check_previous.outputs.previous_exists == 'true'
-        run: |
-          sort current-subdomains.txt > current-sorted.txt
-          sort previous-subdomains.txt > previous-sorted.txt
-          comm -23 current-sorted.txt previous-sorted.txt > new-subdomains.txt
-          echo "NEW_COUNT=$(wc -l < new-subdomains.txt)" >> $GITHUB_ENV
-          
-          comm -13 current-sorted.txt previous-sorted.txt > removed-subdomains.txt
-          echo "REMOVED_COUNT=$(wc -l < removed-subdomains.txt)" >> $GITHUB_ENV
-
-      - name: Prepare Discord notification
-        env:
-          DOMAIN: ${{ github.event.inputs.domain || 'blue.ch' }}
-        run: |
-          # Format current subdomains (limit to 15)
-          CURRENT_SUBDOMAINS=$(head -n 15 current-subdomains.txt | sed 's/^/- /')
-          if [ $SUBDOMAINS_COUNT -gt 15 ]; then
-            CURRENT_SUBDOMAINS="$CURRENT_SUBDOMAINS\n... and $((SUBDOMAINS_COUNT - 15)) more"
-          fi
-          
-          # Format previous subdomains (limit to 15)
-          if [ $PREVIOUS_COUNT -gt 0 ]; then
-            PREV_SUBDOMAINS=$(head -n 15 previous-subdomains.txt | sed 's/^/- /')
-            if [ $PREVIOUS_COUNT -gt 15 ]; then
-              PREV_SUBDOMAINS="$PREV_SUBDOMAINS\n... and $((PREVIOUS_COUNT - 15)) more"
-            fi
-          else
-            PREV_SUBDOMAINS="No previous data"
-          fi
-          
-          # Format new subdomains (limit to 10)
-          if [ "$previous_exists" == "true" ] && [ $NEW_COUNT -gt 0 ]; then
-            NEW_SUBDOMAINS=$(head -n 10 new-subdomains.txt | sed 's/^/- /')
-            if [ $NEW_COUNT -gt 10 ]; then
-              NEW_SUBDOMAINS="$NEW_SUBDOMAINS\n... and $((NEW_COUNT - 10)) more"
-            fi
-          else
-            NEW_SUBDOMAINS="None"
-          fi
-          
-          # Format removed subdomains (limit to 10)
-          if [ "$previous_exists" == "true" ] && [ $REMOVED_COUNT -gt 0 ]; then
-            REMOVED_SUBDOMAINS=$(head -n 10 removed-subdomains.txt | sed 's/^/- /')
-            if [ $REMOVED_COUNT -gt 10 ]; then
-              REMOVED_SUBDOMAINS="$REMOVED_SUBDOMAINS\n... and $((REMOVED_COUNT - 10)) more"
-            fi
-          else
-            REMOVED_SUBDOMAINS="None"
-          fi
-          
-          # Create Discord embed
-          PAYLOAD=$(jq -n \
-            --arg title "Subdomain Report for $DOMAIN" \
-            --arg current "$SUBDOMAINS_COUNT" \
-            --arg previous "$PREVIOUS_COUNT" \
-            --arg new "$NEW_COUNT" \
-            --arg removed "$REMOVED_COUNT" \
-            --arg currentlist "$CURRENT_SUBDOMAINS" \
-            --arg prevlist "$PREV_SUBDOMAINS" \
-            --arg newlist "$NEW_SUBDOMAINS" \
-            --arg removedlist "$REMOVED_SUBDOMAINS" \
-            '{
-              "embeds": [{
-                "title": $title,
-                "color": 5814783,
-                "fields": [
-                  {"name": "Current Subdomains", "value": $current, "inline": true},
-                  {"name": "Previous Subdomains", "value": $previous, "inline": true},
-                  {"name": "New Subdomains", "value": $new, "inline": true},
-                  {"name": "Removed Subdomains", "value": $removed, "inline": true},
-                  {"name": "Current Subdomains List", "value": $currentlist},
-                  {"name": "Previous Subdomains List", "value": $prevlist},
-                  {"name": "New Subdomains List", "value": $newlist},
-                  {"name": "Removed Subdomains List", "value": $removedlist}
-                ],
-                "footer": {"text": "RobustaStudio Subdomain Monitor"}
-              }]
-            }')
-          
-          echo "PAYLOAD<<EOF" >> $GITHUB_ENV
-          echo "$PAYLOAD" >> $GITHUB_ENV
-          echo "EOF" >> $GITHUB_ENV
-
-      - name: Send to Discord
-        env:
-          WEBHOOK_URL: ${{ secrets.DISCORD_WEB_HOOK }}
-        run: |
-          curl -H "Content-Type: application/json" \
-            -d "$PAYLOAD" \
-            "$WEBHOOK_URL"
-
-      - name: Update previous results
-        run: |
-          cp current-subdomains.txt previous-subdomains.txt
-
-      - name: Commit and push changes
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add previous-subdomains.txt
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "Update previous subdomains list"
-            git push origin main
-          fi
-
-      - name: Cleanup
-        if: always()
-        run: |
-          rm -f current-subdomains.txt previous-subdomains.txt new-subdomains.txt removed-subdomains.txt current-sorted.txt previous-sorted.txt
+            while IFS= read -r host || [ -n "$host" ]; do
+              host="$(printf '%s' "$host" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+              [ -z "$host" ] && continue
+              chaos -d "$host" -silent -key "$CHAOS_KEY" || true
+            done < known-subdomains.txt > chaos-out.txt
